@@ -20,7 +20,11 @@ const PORT = Number(process.env.PORT || 8402);
 const PAY_TO = process.env.PAY_TO_ADDRESS || '0x04C47BACa7ffb1678ac27a5D1D1f21277851eAf0';
 const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FACILITATOR_URL = (process.env.FACILITATOR_URL || 'https://facilitator.payai.network').replace(/\/$/, '');
-const BASE_RPC_URL = process.env.BASE_RPC_URL || 'https://mainnet.base.org';
+const BASE_RPC_URLS = (process.env.BASE_RPC_URL ? [process.env.BASE_RPC_URL] : []).concat([
+  'https://base.llamarpc.com',
+  'https://mainnet.base.org',
+  'https://1rpc.io/base',
+]);
 const PRICE_ATOMIC = '5000'; // $0.005 USDC (6 decimals)
 const PRICE_USD = '0.005';
 
@@ -154,15 +158,23 @@ export async function handleBaseWalletCheck(body) {
   }
   const addr = body.address;
   const rpcCall = async (method, params) => {
-    const r = await fetch(BASE_RPC_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const j = await r.json();
-    if (j.error) throw new Error(j.error.message || 'rpc_error');
-    return j.result;
+    let lastErr;
+    for (const rpcUrl of BASE_RPC_URLS) {
+      try {
+        const r = await fetch(rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+          signal: AbortSignal.timeout(8000),
+        });
+        const j = await r.json();
+        if (j.error) throw new Error(j.error.message || 'rpc_error');
+        return j.result;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('all_base_rpcs_failed');
   };
 
   const balOfData = '0x70a08231' + addr.slice(2).toLowerCase().padStart(64, '0');
@@ -263,75 +275,77 @@ function readJsonBody(req) {
   });
 }
 
+export async function requestHandler(req, res) {
+  const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const path = urlObj.pathname;
+  const baseUrl = `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host || `localhost:${PORT}`}`;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
+    return res.end();
+  }
+
+  if (req.method === 'GET' && path === '/health') {
+    return sendJson(res, 200, { ok: true, service: 'base-agent-guard-x402', network: 'eip155:8453', payTo: PAY_TO, priceUsdc: PRICE_USD });
+  }
+
+  if (req.method === 'GET' && path === '/.well-known/x402') {
+    return sendJson(res, 200, {
+      version: 1,
+      x402Version: 2,
+      protocol: 'x402',
+      payTo: PAY_TO,
+      network: 'eip155:8453',
+      asset: BASE_USDC,
+      resources: Object.keys(ROUTES).map((r) => `${baseUrl}${r}`),
+      instructions: 'Pay-per-call x402 v2 security & verification tools on Base Mainnet (USDC).',
+    });
+  }
+
+  if (req.method === 'GET' && path === '/openapi.json') {
+    const paths = {};
+    for (const [r, meta] of Object.entries(ROUTES)) {
+      paths[r] = {
+        post: {
+          summary: meta.description,
+          requestBody: { required: true, content: { 'application/json': { schema: meta.inputSchema } } },
+          responses: { '200': { description: 'OK' }, '402': { description: 'Payment Required (x402 v2)' } },
+        },
+      };
+    }
+    return sendJson(res, 200, { openapi: '3.1.0', info: { title: 'Base Agent Guard x402 API', version: '1.0.0' }, paths });
+  }
+
+  if (ROUTES[path]) {
+    const fullUrl = `${baseUrl}${path}`;
+    const challenge = buildPaymentRequirements(fullUrl, path);
+    const paySig = req.headers['payment-signature'] || req.headers['x-payment'];
+    if (!paySig) {
+      const b64Challenge = Buffer.from(JSON.stringify(challenge)).toString('base64');
+      return sendJson(res, 402, challenge, { 'PAYMENT-REQUIRED': b64Challenge });
+    }
+    const paid = await verifyAndSettleX402(String(paySig), challenge.accepts[0]);
+    if (!paid.ok) {
+      return sendJson(res, 402, { ...challenge, paymentError: paid.reason });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : await readJsonBody(req);
+      let result;
+      if (path === '/v1/x402-audit') result = await handleX402Audit(body);
+      else if (path === '/v1/prompt-guard') result = handlePromptGuard(body);
+      else result = await handleBaseWalletCheck(body);
+      const receiptB64 = Buffer.from(JSON.stringify(paid.settlement)).toString('base64');
+      return sendJson(res, 200, { ok: true, result, settlement: paid.settlement }, { 'PAYMENT-RESPONSE': receiptB64 });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  return sendJson(res, 404, { ok: false, error: 'not_found' });
+}
+
 export function createServer() {
-  return http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    const path = urlObj.pathname;
-    const baseUrl = `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host || `localhost:${PORT}`}`;
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
-      return res.end();
-    }
-
-    if (req.method === 'GET' && path === '/health') {
-      return sendJson(res, 200, { ok: true, service: 'base-agent-guard-x402', network: 'eip155:8453', payTo: PAY_TO, priceUsdc: PRICE_USD });
-    }
-
-    if (req.method === 'GET' && path === '/.well-known/x402') {
-      return sendJson(res, 200, {
-        version: 1,
-        x402Version: 2,
-        protocol: 'x402',
-        payTo: PAY_TO,
-        network: 'eip155:8453',
-        asset: BASE_USDC,
-        resources: Object.keys(ROUTES).map((r) => `${baseUrl}${r}`),
-        instructions: 'Pay-per-call x402 v2 security & verification tools on Base Mainnet (USDC).',
-      });
-    }
-
-    if (req.method === 'GET' && path === '/openapi.json') {
-      const paths = {};
-      for (const [r, meta] of Object.entries(ROUTES)) {
-        paths[r] = {
-          post: {
-            summary: meta.description,
-            requestBody: { required: true, content: { 'application/json': { schema: meta.inputSchema } } },
-            responses: { '200': { description: 'OK' }, '402': { description: 'Payment Required (x402 v2)' } },
-          },
-        };
-      }
-      return sendJson(res, 200, { openapi: '3.1.0', info: { title: 'Base Agent Guard x402 API', version: '1.0.0' }, paths });
-    }
-
-    if (ROUTES[path]) {
-      const fullUrl = `${baseUrl}${path}`;
-      const challenge = buildPaymentRequirements(fullUrl, path);
-      const paySig = req.headers['payment-signature'] || req.headers['x-payment'];
-      if (!paySig) {
-        const b64Challenge = Buffer.from(JSON.stringify(challenge)).toString('base64');
-        return sendJson(res, 402, challenge, { 'PAYMENT-REQUIRED': b64Challenge });
-      }
-      const paid = await verifyAndSettleX402(String(paySig), challenge.accepts[0]);
-      if (!paid.ok) {
-        return sendJson(res, 402, { ...challenge, paymentError: paid.reason });
-      }
-      try {
-        const body = await readJsonBody(req);
-        let result;
-        if (path === '/v1/x402-audit') result = await handleX402Audit(body);
-        else if (path === '/v1/prompt-guard') result = handlePromptGuard(body);
-        else result = await handleBaseWalletCheck(body);
-        const receiptB64 = Buffer.from(JSON.stringify(paid.settlement)).toString('base64');
-        return sendJson(res, 200, { ok: true, result, settlement: paid.settlement }, { 'PAYMENT-RESPONSE': receiptB64 });
-      } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
-      }
-    }
-
-    return sendJson(res, 404, { ok: false, error: 'not_found' });
-  });
+  return http.createServer(requestHandler);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
