@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: base-agent-guard-x402
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: PAY_TO_ADDRESS
+        value: "0x04C47BACa7ffb1678ac27a5D1D1f21277851eAf0"
+      - key: FACILITATOR_URL
+        value: "https://facilitator.payai.network"
+      - key: BASE_RPC_URL
+        value: "https://mainnet.base.org"

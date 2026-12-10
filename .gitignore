@@ -1,0 +1,4 @@
+.evm_wallet.json
+node_modules/
+.DS_Store
+*.log

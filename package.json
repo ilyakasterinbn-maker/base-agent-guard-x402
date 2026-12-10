@@ -1,0 +1,14 @@
+{
+  "name": "base-agent-guard-x402",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-dep x402 v2 Base Mainnet USDC micro-API (x402-audit, prompt-guard, base-wallet-check)",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test_x402.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
