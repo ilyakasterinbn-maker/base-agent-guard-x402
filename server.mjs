@@ -278,14 +278,17 @@ function readJsonBody(req) {
 export async function requestHandler(req, res) {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const path = urlObj.pathname;
-  const baseUrl = `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host || `localhost:${PORT}`}`;
+    const host = req.headers.host || `localhost:${PORT}`;
+  const isLocal = /^(localhost|127\.0\.0\.1)(:|$)/i.test(host);
+  const proto = String(req.headers['x-forwarded-proto'] || req.headers['cloudfront-forwarded-proto'] || (isLocal ? 'http' : 'https')).split(',')[0].trim();
+  const baseUrl = `${proto}://${host}`;
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
     return res.end();
   }
 
-  if (req.method === 'GET' && path === '/health') {
+  if (req.method === 'GET' && (path === '/' || path === '/health')) {
     return sendJson(res, 200, { ok: true, service: 'base-agent-guard-x402', network: 'eip155:8453', payTo: PAY_TO, priceUsdc: PRICE_USD });
   }
 
