@@ -350,5 +350,5 @@ export function createServer() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const srv = createServer();
-  srv.listen(PORT, () => console.log(`x402 service listening on :${PORT} payTo=${PAY_TO}`));
+  srv.listen(PORT, '0.0.0.0', () => console.log(`x402 service listening on 0.0.0.0:${PORT} payTo=${PAY_TO}`));
 }
